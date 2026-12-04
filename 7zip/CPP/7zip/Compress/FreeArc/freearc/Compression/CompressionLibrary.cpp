@@ -1,0 +1,944 @@
+#include "Compression.h"
+#include "MultiThreading.h"
+#include "LZMA/Windows/Synchronization.cpp"
+
+// ����������� ������ �������� ������� ������ � ���������� ����� ������ � ��������
+int timed_decompress (COMPRESSION_METHOD *compressor, CALLBACK_FUNC *callback, void *auxdata)
+{
+  //SET_JMP_POINT( FREEARC_ERRCODE_GENERAL);
+  double time0 = GetThreadCPUTime();
+  int result = compressor->decompress (callback, auxdata);
+  double time1 = GetThreadCPUTime(), t;
+  if (time0>=0 && time1>=0 && compressor->addtime>=0)
+    t = compressor->addtime + time1 - time0;
+  else
+    t = -1;
+  callback ("time", &t, 0, auxdata);
+  return result;
+}
+
+// ����������� ������ �������� ������� ������
+int Decompress (char *method, CALLBACK_FUNC *callback, void *auxdata)
+{
+  COMPRESSION_METHOD *compressor = ParseCompressionMethod (method);
+  if (compressor){
+    int result = timed_decompress (compressor, callback, auxdata);
+    delete compressor;
+    return result;}
+  else
+    return FREEARC_ERRCODE_INVALID_COMPRESSOR;
+}
+
+// ��������� �� �������� ������ ����������� ������ ������ � ����������� ������ ���� �������
+int DecompressWithHeader (CALLBACK_FUNC *callback, void *auxdata)
+{
+  char method [MAX_METHOD_STRLEN];
+  for (int i=0; i<MAX_METHOD_STRLEN; i++)
+  {
+    // ����������� ������ ������� ������, ���� �� ������ ������ ����� ������
+    callback ("read", &method[i], 1, auxdata);
+    if (method[i]=='\0')
+      return Decompress (method, callback, auxdata);
+  }
+  return FREEARC_ERRCODE_INVALID_COMPRESSOR;  // ���� �� ��������, ���� � ������ MAX_METHOD_STRLEN �������� ������� ������ �� ������� ������� '\0'
+}
+
+// Callback-������� ������/������ ��� (���)������� � ������
+void *readPtr;    // ������� ������� �������� ������
+int   readLeft;   // ������� ���� ��� �������� �� ������� ������
+void *writePtr;   // ������� ������� ������������ ������
+int   writeLeft;  // ������� ���� ��� �������� � �������� ������
+int ReadWriteMem (const char *what, void *buf, int size, void *callback)
+{
+  if (strequ(what,"read")) {
+    int read_bytes = readLeft<size ? readLeft : size;
+    memcpy (buf, readPtr, read_bytes);
+    readPtr   = (uint8*)readPtr+read_bytes;
+    readLeft -= read_bytes;
+    return read_bytes;
+  } else if (strequ(what,"write")) {
+    if (size>writeLeft)  return FREEARC_ERRCODE_OUTBLOCK_TOO_SMALL;
+    memcpy (writePtr, buf, size);
+    writePtr   = (uint8*)writePtr+size;
+    writeLeft -= size;
+    return size;
+  } else {
+    return FREEARC_ERRCODE_NOT_IMPLEMENTED;
+  }
+}
+
+// ����������� ������ � ������, ������� � �������� ����� �� ����� outputSize ����.
+// ���������� ��� ������ ��� ���������� ����, ���������� � �������� �����
+#ifdef FREEARC_DLL
+int ReadWriteMemBuf (const char *what, void *buf, int size, void *_membuf);
+int DecompressMem (char *method, void *input, int inputSize, void *output, int outputSize)
+{
+  MemBuf membuf(input, inputSize, output, outputSize);
+  int result = strchr (method, COMPRESSION_METHODS_DELIMITER)
+                 ? MultiDecompress (method, ReadWriteMemBuf, &membuf)
+                 : Decompress (method, ReadWriteMemBuf, &membuf);
+  return result<0 ? result : membuf.written();
+}
+#else
+int DecompressMem (char *method, void *input, int inputSize, void *output, int outputSize)
+{
+  readPtr=input, readLeft=inputSize, writePtr=output, writeLeft=outputSize;
+  int result = strchr (method, COMPRESSION_METHODS_DELIMITER)
+                 ? MultiDecompress (method, ReadWriteMem, 0)
+                 : Decompress (method, ReadWriteMem, 0);
+  return result<0 ? result : outputSize-writeLeft;
+}
+#endif
+
+// ����������� ������ � ������, ������� � �������� ����� �� ����� outputSize ����.
+// ���������� ��� ������ ��� ���������� ����, ���������� � �������� �����
+int DecompressMemWithHeader (void *input, int inputSize, void *output, int outputSize)
+{
+  readPtr=input, readLeft=inputSize, writePtr=output, writeLeft=outputSize;
+  int result = DecompressWithHeader (ReadWriteMem, 0);
+  return result<0 ? result : outputSize-writeLeft;
+}
+
+#ifndef FREEARC_DECOMPRESS_ONLY
+
+// ��������� ������ �������� ������� ������ � ���������� ����� ������ � ��������
+int timed_compress (COMPRESSION_METHOD *compressor, CALLBACK_FUNC *callback, void *auxdata)
+{
+  //SET_JMP_POINT( FREEARC_ERRCODE_GENERAL);
+  double time0 = GetThreadCPUTime();
+  int result = compressor->compress (callback, auxdata);
+  double time1 = GetThreadCPUTime(), t;
+  if (time0>=0 && time1>=0 && compressor->addtime>=0)
+    t = compressor->addtime + time1 - time0;
+  else
+    t = -1;
+  callback ("time", &t, 0, auxdata);
+  return result;
+}
+
+// ��������� ������ �������� ������� ������
+int Compress (char *method, CALLBACK_FUNC *callback, void *auxdata)
+{
+  COMPRESSION_METHOD *compressor = ParseCompressionMethod (method);
+  if (compressor){
+    int result = timed_compress (compressor, callback, auxdata);
+    delete compressor;
+    return result;}
+  else
+    return FREEARC_ERRCODE_INVALID_COMPRESSOR;
+}
+
+// �������� � �������� ����� ����������� ������ ������ � ��������� ������ ���� �������
+int CompressWithHeader (char *method, CALLBACK_FUNC *callback, void *auxdata)
+{
+  COMPRESSION_METHOD *compressor = ParseCompressionMethod (method);
+  if (compressor){
+    char canonical_method [MAX_METHOD_STRLEN];
+    compressor->ShowCompressionMethod (canonical_method);
+    int result = callback ("write", canonical_method, strlen(canonical_method)+1, auxdata);
+    if (result>=0) result = timed_compress (compressor, callback, auxdata);
+    delete compressor;
+    return result;}
+  else
+    return FREEARC_ERRCODE_INVALID_COMPRESSOR;
+}
+
+// ��������� ������ � ������, ������� � �������� ����� �� ����� outputSize ����.
+// ���������� ��� ������ ��� ���������� ����, ���������� � �������� �����
+int CompressMem (char *method, void *input, int inputSize, void *output, int outputSize)
+{
+  readPtr=input, readLeft=inputSize, writePtr=output, writeLeft=outputSize;
+  int result = Compress (method, ReadWriteMem, 0);
+  return result<0 ? result : outputSize-writeLeft;
+}
+
+// ��������� ������ � ������, ������� � �������� ����� �� ����� outputSize ����.
+// ���������� ��� ������ ��� ���������� ����, ���������� � �������� �����
+int CompressMemWithHeader (char *method, void *input, int inputSize, void *output, int outputSize)
+{
+  readPtr=input, readLeft=inputSize, writePtr=output, writeLeft=outputSize;
+  int result = CompressWithHeader (method, ReadWriteMem, 0);
+  return result<0 ? result : outputSize-writeLeft;
+}
+
+// ������� � canonical_method ������������ ������������� ������ ������ in_method
+int CanonizeCompressionMethod (char *method, char *canonical_method)
+{
+  COMPRESSION_METHOD *compressor = ParseCompressionMethod (method);
+  if (compressor){
+    compressor->ShowCompressionMethod (canonical_method);
+    delete compressor;
+    return FREEARC_OK;}
+  else
+    return FREEARC_ERRCODE_INVALID_COMPRESSOR;
+}
+
+
+#define Generate_Getter(GETTER)                                              \
+  MemSize GETTER (char *method)                                              \
+  {                                                                          \
+    COMPRESSION_METHOD *compressor = ParseCompressionMethod (method);        \
+    if (compressor){                                                         \
+      MemSize bytes = compressor->GETTER();                                  \
+      delete compressor;                                                     \
+      return bytes;}                                                         \
+    else                                                                     \
+      return (MemSize)FREEARC_ERRCODE_INVALID_COMPRESSOR;                    \
+  }                                                                          \
+
+#define Generate_Setter(SETTER)                                              \
+  int SETTER (char *in_method, MemSize bytes, char *out_method)              \
+  {                                                                          \
+    COMPRESSION_METHOD *compressor = ParseCompressionMethod (in_method);     \
+    if (compressor){                                                         \
+      compressor->SETTER (bytes);                                            \
+      compressor->ShowCompressionMethod (out_method);                        \
+      delete compressor;                                                     \
+      return FREEARC_OK;}                                                    \
+    else                                                                     \
+      return FREEARC_ERRCODE_INVALID_COMPRESSOR;                             \
+  }                                                                          \
+
+// ���������� � ������, ����������� ��� ��������/����������, ������� ������� � ������� �����.
+Generate_Getter(GetCompressionMem)
+Generate_Getter(GetDictionary)
+Generate_Getter(GetBlockSize)
+
+uint64 GetCompressionMem64 (char *method)
+{
+  COMPRESSION_METHOD *compressor = ParseCompressionMethod (method);
+  if (compressor){
+    uint64 bytes = compressor->GetCompressionMem64();
+    delete compressor;
+    return bytes;}
+  else
+    return 0;
+}
+
+// ���������� � out_method ����� ����� ������, ����������� �� �������������
+// ���������������� ���������� ������ ��� ��������/���������� ��� �������/������� �����
+Generate_Setter(SetCompressionMem)
+Generate_Setter(SetDecompressionMem)
+Generate_Setter(SetDictionary)
+Generate_Setter(SetBlockSize)
+
+// ���������� � out_method ����� ����� ������, ��������, ���� ����������,
+// ������������ ���������� ������ / ��� ������� / ������ �����
+Generate_Setter(LimitCompressionMem)
+Generate_Setter(LimitDecompressionMem)
+Generate_Setter(LimitDictionary)
+Generate_Setter(LimitBlockSize)
+
+#endif  // !defined (FREEARC_DECOMPRESS_ONLY)
+
+
+// ���������� � ������, ����������� ��� ����������
+MemSize GetDecompressionMem (char *method)
+{
+  COMPRESSION_METHOD *compressor = ParseCompressionMethod (method);
+  if (compressor){
+    MemSize bytes = compressor->GetDecompressionMem();
+    delete compressor;
+    return bytes;}
+  else
+    return (MemSize)FREEARC_ERRCODE_INVALID_COMPRESSOR;
+}
+
+uint64 GetDecompressionMem64 (char *method)
+{
+  COMPRESSION_METHOD *compressor = ParseCompressionMethod (method);
+  if (compressor){
+    uint64 bytes = compressor->GetDecompressionMem64();
+    delete compressor;
+    return bytes;}
+  else
+    return 0;
+}
+
+
+// ������������� �����. ���������:
+//   what: "compress", "decompress", "setCompressionMem", "limitDictionary"...
+//   data: ������ ��� �������� � �������, ��������� �� ���������� ����������� ��������
+//   param&result: ������� �������� ��������, ��� ���������� ��� ������ �������������� ��������
+// �������������� ��������� ��������������� � NULL/0. result<0 - ��� ������
+int COMPRESSION_METHOD::doit (char *what, int param, void *data, CALLBACK_FUNC *callback)
+{
+       if (strequ (what, "encryption?"))           return 0;        // ��� �������� ����������?
+  else if (strequ (what, "GetCompressionMem"))     return 0;        // ����� ������, ����������� ��� ��������
+  else if (strequ (what, "GetDecompressionMem"))   return 0;        // ����� ������, ����������� ��� ����������
+  else                                             return FREEARC_ERRCODE_NOT_IMPLEMENTED;
+}
+
+int ReadWriteMemBuf (const char *what, void *buf, int size, void *_membuf)
+{
+  MemBuf *membuf = (MemBuf*)_membuf;
+  if (strequ(what,"read")  &&  membuf->readPtr) {
+    int read_bytes = membuf->readLeft<size ? membuf->readLeft : size;
+    memcpy (buf, membuf->readPtr, read_bytes);
+    membuf->readPtr  += read_bytes;
+    membuf->readLeft -= read_bytes;
+    return read_bytes;
+  } else if (strequ(what,"write")  &&  membuf->writePtr) {
+    if (size > membuf->writeLeft)  return FREEARC_ERRCODE_OUTBLOCK_TOO_SMALL;
+    memcpy (membuf->writePtr, buf, size);
+    membuf->writePtr  += size;
+    membuf->writeLeft -= size;
+    return size;
+  } else {
+    return (membuf->callback? membuf->callback (what, buf, size, membuf->auxdata)
+                            : FREEARC_ERRCODE_NOT_IMPLEMENTED);
+  }
+}
+
+int COMPRESSION_METHOD::DeCompressMem (COMPRESSION direction, void *input, int inputSize, void *output, int *outputSize, CALLBACK_FUNC *callback, void *auxdata, void **CodecState)
+{
+  if (!input && !callback)  return FREEARC_OK;
+  int cap = outputSize ? *outputSize : 0;
+  MemBuf membuf(input, inputSize, output, cap, callback, auxdata);
+  int result  =  (direction==COMPRESS?
+#ifndef FREEARC_DECOMPRESS_ONLY
+                                       compress   (ReadWriteMemBuf, &membuf)
+#else
+                                       FREEARC_ERRCODE_ONLY_DECOMPRESS
+#endif
+                                     : decompress (ReadWriteMemBuf, &membuf));
+  if (outputSize) *outputSize = membuf.written();
+  return result;
+}
+
+
+// ****************************************************************************************************************************
+// ���������� ������, ������ �������� �������                                                                                 *
+// ****************************************************************************************************************************
+
+// ��������� ������ ������ ������
+struct Params
+{
+  CThread             thread;         // OS thread executing this (de)compression algorithm
+  int                 thread_num;     // Number of method in chain (0..N-1)
+  int                 threads_total;  // Total amount of methods in chain (N)
+  CMETHOD             method;         // String denoting (de)compression method with its parameters
+  CALLBACK_FUNC*      callback;       // Original callback (function that reads data in first method and write data in last one)
+  void*               auxdata;        // Original callback parameter
+  BYTE*               buf;            // Buffer that points to data sent from i'th thread to i+1'th
+  int                 size;           // Amount of data in the buf
+  CManualResetEvent*  done;           // Set when (de)compression is finished or error was found
+  int*                retcode;        // Overall multi_decompress return code
+  CCriticalSection*   retcode_cs;     // Ensure single-threaded access to retcode
+  CSemaphore          read;
+  CSemaphore          write;
+  struct CoalesceBuffer *coalesce;    // -nobitexact write coalescing buffer of this compression stage (or NULL)
+
+  // Abort multi_decompress and set its exit code
+  void SetExitCode (int code)
+  {
+    CCriticalSectionLock lock(*retcode_cs);
+    if (*retcode == 0)  *retcode = code;   // Save into retcode first error code signalled (subsequent error codes may be sequels of the first one)
+    done->Set();
+  }
+};
+static DWORD WINAPI multi_decompress_thread (void *paramPtr);
+static int multi_decompress_callback (const char *what, void *buf, int size, void *paramPtr);
+
+// Stage-to-stage transport is one rendezvous per write. Gathering small writes into 1 MB
+// pieces keeps the byte stream identical and cuts the futex wake-ups between stages.
+const int MULTI_COMPRESS_COALESCE_SIZE = 1*mb;
+struct CoalesceBuffer
+{
+  BYTE *buf;
+  int   fill;
+};
+static int multi_coalesce_flush (Params *param);
+static int multi_coalesce_callback (const char *what, void *buf, int size, void *paramPtr);
+
+
+// ����������� ������, ������ �������� �������
+int MultiDecompress (char *_method, CALLBACK_FUNC *callback, void *auxdata)
+{
+  char *method = strdup_msg(_method);
+
+  // �������� ���������� �� ��������� ��������� � �������� ��� ������� �� ��� ��������� ����
+  CMETHOD cm[MAX_METHODS_IN_COMPRESSOR];
+  Params  param[MAX_METHODS_IN_COMPRESSOR];
+  int N = split (method, COMPRESSION_METHODS_DELIMITER, cm, MAX_METHODS_IN_COMPRESSOR);
+
+  CManualResetEvent  done;           // Set when (de)compression is finished or error was found
+  int                retcode = 0;    // multi_decompress return code
+  CCriticalSection   retcode_cs;     // Ensure single-threaded access to retcode
+
+  // Create semaphores for inter-thread communication
+  for (int i=0; i<N; i++)
+  {
+    param[i].read .Create(0,1);
+    param[i].write.Create(0,1);
+  }
+  // Start N threads
+  for (int i=0; i<N; i++)
+  {
+    param[i].thread_num    = i;
+    param[i].threads_total = N;
+    param[i].method        = cm[N-1-i];    // ��� ���������� ������� ���� ����� ������ :D
+    param[i].callback      = callback;
+    param[i].auxdata       = auxdata;
+    param[i].done          = &done;
+    param[i].retcode       = &retcode;
+    param[i].retcode_cs    = &retcode_cs;
+    param[i].coalesce      = NULL;
+    param[i].thread.Create (multi_decompress_thread, &param[i]);
+  }
+
+  done.Lock();    // wait for error or finish of last thread
+
+  // Wait until all threads will be finished and return errcode or 0 at success
+  for (int i=0; i<N; i++)
+    param[i].thread.Wait();
+    //printf("\nreleased %d    ", i);
+  FreeAndNil(method);
+  return retcode;
+}
+
+
+// ���� ���� ���������� � multi_decompress
+static DWORD WINAPI multi_decompress_thread (void *paramPtr)
+{
+  Params *param = (Params*) paramPtr;
+  // �� ��������� ���� thread, ���� �� ������� ����� �� ����������� (��� �������� ������)
+  if (param->thread_num > 0)
+    param->read.Lock(),           // ������� ���������� �� ������ (��������� ������ � ������)
+    param->read.Release();        // ���������� ���������� �� ������
+  //printf("\nstarted %d    ", param->thread_num);
+  CoalesceBuffer cb;
+  cb.buf = NULL;
+  cb.fill = 0;
+  if (param->thread_num < param->threads_total-1) {
+    cb.buf = (BYTE*) malloc (MULTI_COMPRESS_COALESCE_SIZE);
+    if (cb.buf) param->coalesce = &cb;
+  }
+#ifdef FREEARC_DLL
+  int ret;
+  if (!jmpready && setjmp(jumper) != 0) {
+    jmpready = FALSE;
+    ret = FREEARC_ERRCODE_BAD_COMPRESSED_DATA;
+  } else {
+    jmpready = TRUE;
+    ret = Decompress (param->method, multi_coalesce_callback, param);
+    jmpready = FALSE;
+  }
+#else
+  int ret = Decompress (param->method, multi_coalesce_callback, param);
+#endif
+  if (param->coalesce) {
+    int r = multi_coalesce_flush (param);
+    param->coalesce = NULL;
+    if (r<0 && ret>=0 && r!=FREEARC_ERRCODE_NO_MORE_DATA_REQUIRED) ret = r;
+  }
+  free (cb.buf);
+  // Abort multi_decompress if decompress() returned error code
+  if (ret<0)
+    param->SetExitCode (ret);
+  // Tell the previous thread that no more data required
+  if (param->thread_num > 0)
+    param[-1].size = -1,
+    param[-1].write.Release();
+  // Tell the next thread that no more data will be supplied to it
+  if (param->thread_num < param->threads_total-1)
+    param->size = -1,
+    param[+1].read.Release();
+  // If the last thread finished then no more data will be output, so we can finish multi_decompress
+  if (param->thread_num == param->threads_total-1)
+    param->SetExitCode(0);
+  //printf("\nfinished %d    ", param->thread_num);
+  ppmd_release_thread_arenas();
+  return 0;
+}
+
+
+// Callback-������� ������/������ ��� multi_decompress_thread
+static int multi_decompress_callback (const char *what, void *_buf, int size, void *paramPtr)
+{
+  Params *param = (Params*) paramPtr;
+  BYTE *buf = (BYTE*)_buf;
+  //printf("\n%s %d........  ", what, param->thread_num);
+
+  // ������ ������ � ��������� ����
+  if (strequ(what,"write")  &&  param->thread_num < param->threads_total-1)
+  {
+    param->buf  = buf;
+    param->size = size;
+    param[+1].read.Release();   // ��� ���������� �� ������ (� ������ ��������� ������)
+    param->write.Lock();        // ������� ���������� �� ����� (����� ����, ��� ��� ������ ����� ���������)
+    //printf("\n%s %d -> %d  ", what, param->thread_num, param->size<0? -1 : size);
+    return param->size<0? FREEARC_ERRCODE_NO_MORE_DATA_REQUIRED : size;
+  }
+
+  // ������ ������ �� ����������� �����
+  else if (strequ(what,"read")  &&  param->thread_num > 0)
+  {
+    int prev=0;
+loop:
+    //if (size==0)  return prev;
+    param->read.Lock();             // ������� ���������� �� ������ (��������� ������ � ������)
+    if (param[-1].size < 0)         // ������ ������ �� ����� - ���������� ���� ��������
+    {
+      param->read.Release();        // ���������� ���������� �� ������
+      //printf("\n%s %d -> %d  ", what, param->thread_num, prev);
+      return prev;
+    }
+    else if (size <= param[-1].size)
+    {
+      memcpy (buf, param[-1].buf, size);
+      param[-1].buf  += size;
+      param[-1].size -= size;
+      param->read.Release();        // ���������� ���������� �� ������
+      //printf("\n%s %d -> %d  ", what, param->thread_num, prev+size);
+      return prev+size;
+    }
+    else // param[-1].size < size
+    {
+      memcpy (buf, param[-1].buf, param[-1].size);
+      buf  += param[-1].size;
+      size -= param[-1].size;
+      prev += param[-1].size;
+      param[-1].write.Release();    // ��� ���������� �� ����� �� ������ (����� ����)
+      goto loop;
+    }
+  }
+
+  // ������ � ������ �����, ������ � ���������,
+  // � ����� ��� ����������� ����� ������� ���������� �� ���������� � ������������ callback
+  else
+  {
+    int n = param->callback (what, buf, size, param->auxdata);
+    //printf("\n%s %d -> %d  ", what, param->thread_num, n);
+    return n;
+  }
+}
+
+static int multi_coalesce_flush (Params *param)
+{
+  CoalesceBuffer *cb = param->coalesce;
+  if (!cb || cb->fill == 0)  return 0;
+  int n = cb->fill;
+  cb->fill = 0;
+  int ret = multi_decompress_callback ("write", cb->buf, n, param);
+  return ret<0? ret : 0;
+}
+
+static int multi_coalesce_callback (const char *what, void *_buf, int size, void *paramPtr)
+{
+  Params *param = (Params*) paramPtr;
+  CoalesceBuffer *cb = param->coalesce;
+  if (cb && strequ(what,"write") && param->thread_num < param->threads_total-1)
+  {
+    if (size >= MULTI_COMPRESS_COALESCE_SIZE/2)
+    {
+      int ret = multi_coalesce_flush (param);
+      if (ret<0)  return ret;
+      return multi_decompress_callback (what, _buf, size, param);
+    }
+    if (size > 0 && cb->fill + size > MULTI_COMPRESS_COALESCE_SIZE)
+    {
+      int ret = multi_coalesce_flush (param);
+      if (ret<0)  return ret;
+    }
+    if (size > 0) {
+      memcpy (cb->buf + cb->fill, _buf, size);
+      cb->fill += size;
+    }
+    return size;
+  }
+  return multi_decompress_callback (what, _buf, size, param);
+}
+
+#ifndef FREEARC_DECOMPRESS_ONLY
+
+static DWORD WINAPI multi_compress_thread (void *paramPtr);
+
+// -nobitexact: write coalescing between the stages of a compression chain.
+// The stage-to-stage transport is a rendezvous (producer and consumer threads are woken up for
+// every "write" call). Some filters emit many small writes (e.g. REP writes every literal run
+// separately), so the handoffs - two futex wake-ups each - dominate the cost of fast chains.
+// Small writes are therefore gathered into a per-stage buffer and handed over in large pieces.
+// The byte stream seen by the next stage is unchanged.
+
+static int multi_compress_flush (Params *param, CoalesceBuffer *cb)
+{
+  if (cb->fill == 0)  return 0;
+  int n = cb->fill;
+  cb->fill = 0;
+  int ret = multi_decompress_callback ("write", cb->buf, n, param);
+  return ret<0? ret : 0;
+}
+
+int MultiCompress (char *_method, CALLBACK_FUNC *callback, void *auxdata)
+{
+  if (strchr (_method, COMPRESSION_METHODS_DELIMITER) == NULL)
+    return Compress (_method, callback, auxdata);
+
+  char *method = strdup_msg(_method);
+  CMETHOD cm[MAX_METHODS_IN_COMPRESSOR];
+  Params  param[MAX_METHODS_IN_COMPRESSOR];
+  int N = split (method, COMPRESSION_METHODS_DELIMITER, cm, MAX_METHODS_IN_COMPRESSOR);
+
+  CManualResetEvent  done;
+  int                retcode = 0;
+  CCriticalSection   retcode_cs;
+
+  for (int i=0; i<N; i++)
+  {
+    param[i].read .Create(0,1);
+    param[i].write.Create(0,1);
+  }
+  for (int i=0; i<N; i++)
+  {
+    param[i].thread_num    = i;
+    param[i].threads_total = N;
+    param[i].method        = cm[i];
+    param[i].callback      = callback;
+    param[i].auxdata       = auxdata;
+    param[i].done          = &done;
+    param[i].retcode       = &retcode;
+    param[i].retcode_cs    = &retcode_cs;
+    param[i].coalesce      = NULL;
+    param[i].thread.Create (multi_compress_thread, &param[i]);
+  }
+
+  done.Lock();
+
+  for (int i=0; i<N; i++)
+    param[i].thread.Wait();
+  FreeAndNil(method);
+  return retcode;
+}
+
+// The coalescing state belongs to the compression stage (Params), not to a thread: some codecs
+// write from several threads (e.g. 4x4 writes its stream header from its main thread and the
+// compressed chunks from its writer thread). With a thread-local buffer, writes coming from the
+// other thread bypassed the bytes still pending in the buffer and the stream was reordered
+// (corrupted archives whenever 4x4 was followed by another stage, e.g. with -p encryption).
+static int multi_compress_callback (const char *what, void *_buf, int size, void *paramPtr)
+{
+  Params *param = (Params*) paramPtr;
+  CoalesceBuffer *cb = param->coalesce;
+  if (cb  &&  strequ(what,"write")  &&  param->thread_num < param->threads_total-1)
+  {
+    if (size >= MULTI_COMPRESS_COALESCE_SIZE/2)
+    {
+      // Large write: flush pending bytes, then hand the caller's buffer over directly
+      int ret = multi_compress_flush (param, cb);
+      if (ret<0)  return ret;
+      return multi_decompress_callback (what, _buf, size, param);
+    }
+    if (cb->fill + size > MULTI_COMPRESS_COALESCE_SIZE)
+    {
+      int ret = multi_compress_flush (param, cb);
+      if (ret<0)  return ret;
+    }
+    memcpy (cb->buf + cb->fill, _buf, size);
+    cb->fill += size;
+    return size;
+  }
+  return multi_decompress_callback (what, _buf, size, param);
+}
+
+static DWORD WINAPI multi_compress_thread (void *paramPtr)
+{
+  Params *param = (Params*) paramPtr;
+  if (param->thread_num > 0)
+    param->read.Lock(),
+    param->read.Release();
+  int ret;
+  if (nobitexact_speed_mode  &&  param->thread_num < param->threads_total-1)
+  {
+    CoalesceBuffer cb;
+    cb.buf  = (BYTE*) malloc (MULTI_COMPRESS_COALESCE_SIZE);
+    cb.fill = 0;
+    param->coalesce = cb.buf? &cb : NULL;
+    ret = Compress (param->method, multi_compress_callback, param);
+    param->coalesce = NULL;
+    if (ret>=0 && cb.buf)
+    {
+      int r = multi_compress_flush (param, &cb);
+      if (r<0 && r!=FREEARC_ERRCODE_NO_MORE_DATA_REQUIRED)  ret = r;
+    }
+    free (cb.buf);
+  }
+  else
+    ret = Compress (param->method, multi_decompress_callback, param);
+  if (ret<0)
+    param->SetExitCode (ret);
+  if (param->thread_num > 0)
+    param[-1].size = -1,
+    param[-1].write.Release();
+  if (param->thread_num < param->threads_total-1)
+    param->size = -1,
+    param[+1].read.Release();
+  if (param->thread_num == param->threads_total-1)
+    param->SetExitCode(0);
+  ppmd_release_thread_arenas();
+  return 0;
+}
+
+#endif
+
+
+// ****************************************************************************************************************************
+// �������                                                                                                                    *
+// ****************************************************************************************************************************
+
+// ������� COMPRESSOR �� ��������� ��������� ������/����������
+//void splitCompressor (COMPRESSOR c, ARRAY<CMETHOD> &cm)
+
+// ��������� ������ what ������ ������ method
+int CompressionService (char *method, char *what, int param, void *data, CALLBACK_FUNC *callback)
+{
+  COMPRESSION_METHOD *compressor = ParseCompressionMethod (method);
+  if (compressor){
+    int result = compressor->doit (what, param, data, callback);
+    delete compressor;
+    return result;}
+  else
+    return FREEARC_ERRCODE_INVALID_COMPRESSOR;
+}
+
+void HideEncryptionKeys (char *compressor, char *out_compressor)
+{
+  if (!out_compressor) return;
+  if (!compressor) { out_compressor[0] = 0; return; }
+  char *o = out_compressor;
+  const char *p = compressor;
+  while (*p)
+  {
+    if (*p == ':' && (p[1] == 'k' || p[1] == 'K'))
+    {
+      p += 2;
+      while (*p && *p != ':' && *p != COMPRESSION_METHODS_DELIMITER) p++;
+      continue;
+    }
+    *o++ = *p++;
+  }
+  *o = 0;
+}
+
+int ApplyPasswordToCompressor (char *compressor, char *password, char *out_compressor)
+{
+  if (!out_compressor)
+    return FREEARC_ERRCODE_INVALID_COMPRESSOR;
+  if (!compressor || !*compressor)
+  {
+    out_compressor[0] = 0;
+    return FREEARC_OK;
+  }
+  if (!strchr (compressor, COMPRESSION_METHODS_DELIMITER))
+    return InjectDecryptionKey (compressor, password, out_compressor);
+
+  char *copy = strdup_msg (compressor);
+  CMETHOD arr[MAX_METHODS_IN_COMPRESSOR];
+  int N = split (copy, COMPRESSION_METHODS_DELIMITER, arr, MAX_METHODS_IN_COMPRESSOR);
+  out_compressor[0] = 0;
+  int remaining = MAX_METHOD_STRLEN;
+  for (int i = 0; i < N; i++)
+  {
+    char part[MAX_METHOD_STRLEN];
+    int rc = InjectDecryptionKey (arr[i], password, part);
+    if (rc < 0) { free (copy); return rc; }
+    int need = (int) strlen (part) + (i ? 1 : 0);
+    if (need >= remaining) { free (copy); return FREEARC_ERRCODE_INVALID_COMPRESSOR; }
+    if (i) strcat (out_compressor, "+");
+    strcat (out_compressor, part);
+    remaining -= need;
+  }
+  free (copy);
+  return FREEARC_OK;
+}
+
+// ���������, ��� ������ ���������� �������� �������� ����������
+int compressorIsEncrypted (COMPRESSOR c)
+{
+  // �������� ���������� �� ��������� ��������� � ������ ����� ��� �������� ����������
+  CMETHOD arr[MAX_METHODS_IN_COMPRESSOR];
+  split (c, COMPRESSION_METHODS_DELIMITER, arr, MAX_METHODS_IN_COMPRESSOR);
+  for (CMETHOD *cm=arr; *cm; cm++)
+    if (CompressionService (*cm, "encryption?") == 1)  return TRUE;
+  return FALSE;
+}
+
+// ���������, ������� ������ ����� ��� ���������� ������, ������ ���� ������������
+MemSize compressorGetDecompressionMem (COMPRESSOR c)
+{
+  // �������� ���������� �� ��������� ��������� � ������������ �� ���������� � ������
+  CMETHOD arr[MAX_METHODS_IN_COMPRESSOR];
+  split (c, COMPRESSION_METHODS_DELIMITER, arr, MAX_METHODS_IN_COMPRESSOR);
+  MemSize sum=0;
+  for (CMETHOD *cm=arr; *cm; cm++)
+    sum += CompressionService (*cm, "GetDecompressionMem");
+  return sum;
+}
+
+
+// Get/set number of threads used for (de)compression. 0 means "autodetect"
+static int CompressionThreads = 1;
+int  __cdecl GetCompressionThreads (void)         {return CompressionThreads;}
+void __cdecl SetCompressionThreads (int threads)
+{
+  CompressionThreads = threads==0? 1 : threads;
+#ifndef FREEARC_DLL
+  static FARPROC f = LoadFromDLL ("SetCompressionThreads");
+  if (f)  ((void (__cdecl *)(int)) f) (threads);
+#endif
+}
+
+
+// Load accelerated function from facompress.dll
+FARPROC LoadFromDLL (char *funcname)
+{
+#ifdef FREEARC_WIN  // Non-Windows platforms aren't yet supported
+  static bool loaded = FALSE;
+  static HMODULE dll = NULL;
+
+  if (!loaded)
+  {
+    loaded = TRUE;
+
+    // Get program's executable filename
+    wchar_t path[MY_FILENAME_MAX];
+    GetModuleFileNameW (NULL, path, MY_FILENAME_MAX);
+
+    // Replace basename part with "facompress.dll"
+    wchar_t *basename = wcsrchr (path, L'\\');
+    if (basename)
+      wcscpy (basename + 1, L"facompress.dll");
+
+    // Load facompress.dll from the same directory as executable
+    dll = LoadLibraryW(path);
+  }
+
+  return GetProcAddress (dll, funcname);
+#else
+  return NULL;
+#endif
+}
+
+// This function cleans up the Compression Library
+void compressionLib_cleanup (void)
+{
+  removeTemporaryFiles();
+}
+
+
+// ****************************************************************************************************************************
+// ��������� ������� ������������������ ����������� ������� ������ � ����� � ���� ������� ���������� ����� ����������� ������ *
+// ****************************************************************************************************************************
+
+template <class PARSER>
+struct Parser
+{
+  PARSER  parser;
+  void*   data;
+};
+
+
+int cmCount = 0;                                       // ���-�� ������������������ ������� ������
+Parser<CM_PARSER>  cmTable[MAX_COMPRESSION_METHODS];   // �������, � ������� ������������ ��� ������������������ ������� ������� ������
+
+// �������� ����� ����� � ������ �������������� ������� ������
+int AddCompressionMethod (CM_PARSER parser)
+{
+  CHECK (cmCount < elements(cmTable), (s,"INTERNAL ERROR: Overflow of compression methods table"));
+  cmTable[cmCount++].parser = parser;
+  return 0;
+}
+
+
+int cmExternalCount = 0;                                       // ���-�� ������������������ ������� ������� ������
+Parser<CM_PARSER2> cmExternalTable[MAX_COMPRESSION_METHODS];   // �������, � ������� ������������ ��� ������������������ ������� ������� ������� ������
+
+// �������� ������� ������� �����������
+void ClearExternalCompressorsTable (void)
+{
+  static int builtins = -1;  if (builtins<0)  builtins=cmExternalCount;
+  cmExternalCount = builtins;  // ������� ������ ���������� �������� ������� �����������
+}
+
+// �������� ������ ������ � �������������� ����������, ������� ������ ���� ������� ����� �������
+int AddExternalCompressionMethod (CM_PARSER2 parser, void *data)
+{
+  CHECK (cmExternalCount < elements(cmExternalTable), (s,"INTERNAL ERROR: Overflow of external compression methods table"));
+  cmExternalTable[cmExternalCount].parser = parser;
+  cmExternalTable[cmExternalCount].data   = data;
+  cmExternalCount++;
+  return 0;
+}
+
+
+// ��������������� ������ ������ COMPRESSION_METHOD, ����������� �����, �������� � ���� ������ `method`
+COMPRESSION_METHOD *ParseCompressionMethod (char* method)
+{
+  // ��������� ������ ������ ������ � ������ ����� `parameters`, �������� ��� �������� � ���������
+  char* parameters [MAX_PARAMETERS];
+  char  local_method [MAX_METHOD_STRLEN];
+  strncopy (local_method, method, sizeof (local_method));
+  split (local_method, COMPRESSION_METHOD_PARAMETERS_DELIMITER, parameters, MAX_PARAMETERS);
+
+  // �������� ��� ������������������ ������� ������� ������ � ����� ���, ������� ������ �������� `parameters`
+  iterate_var (i, cmExternalCount)  {
+     COMPRESSION_METHOD *m = (*cmExternalTable[i].parser) (parameters, cmExternalTable[i].data);
+     if (m)  return m;
+  }
+  iterate_var (i, cmCount)  {
+     COMPRESSION_METHOD *m = (*cmTable[i].parser) (parameters);
+     if (m)  return m;
+  }
+  return NULL;   // ���������� ����� ������ �� ������� �� ����� �� ��������
+}
+
+
+// ***********************************************************************************************************************
+// ���������� ������ STORING                                                                                             *
+// ***********************************************************************************************************************
+
+// ������� "(���)�������", ���������� ������ ���� � ����
+int copy_data (CALLBACK_FUNC *callback, void *auxdata)
+{
+  char buf[BUFFER_SIZE]; int len;
+  while ((len = callback ("read", buf, BUFFER_SIZE, auxdata)) > 0) {
+    if ((len = callback ("write", buf, len, auxdata)) < 0)  break;
+  }
+  return len;
+}
+
+// ������� ����������
+int STORING_METHOD::decompress (CALLBACK_FUNC *callback, void *auxdata)
+{
+  return copy_data (callback, auxdata);
+}
+
+#ifndef FREEARC_DECOMPRESS_ONLY
+
+// ������� ��������
+int STORING_METHOD::compress (CALLBACK_FUNC *callback, void *auxdata)
+{
+  return copy_data (callback, auxdata);
+}
+
+// �������� � buf[MAX_METHOD_STRLEN] ������, ����������� ����� ������ (�������, �������� � parse_STORING)
+void STORING_METHOD::ShowCompressionMethod (char *buf)
+{
+  sprintf (buf, "storing");
+}
+
+#endif  // !defined (FREEARC_DECOMPRESS_ONLY)
+
+// ������������ ������ ���� STORING_METHOD ��� ���������� NULL, ���� ��� ������ ����� ������
+COMPRESSION_METHOD* parse_STORING (char** parameters)
+{
+  if (strcmp (parameters[0], "storing") == 0
+      &&  parameters[1]==NULL )
+    // ���� �������� ������ - "storing" � ���������� � ���� ���, �� ��� ��� �����
+    return new STORING_METHOD;
+  else
+    return NULL;   // ��� �� ����� storing
+}
+
+static int STORING_x = AddCompressionMethod (parse_STORING);   // �������������� ������ ������ STORING_METHOD
+

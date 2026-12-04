@@ -1,0 +1,85 @@
+# FreeArc compression library (vendored, GPLv2) build rules for the gcc build.
+#
+# The sources under Compress/FreeArc/freearc are the FreeArc-c compression
+# core.  They are compiled as a separate set of translation units with their
+# own defines and relaxed warning flags, so that they never interfere with the
+# 7-Zip sources.
+
+FA_DIR = ../../Compress/FreeArc
+FA_SRC = $(FA_DIR)/freearc
+
+FA_FLAGS = \
+  -include $(FA_DIR)/fa_rename.h \
+  -DFREEARC_WIN \
+  -DFREEARC_INTEL_BYTE_ORDER \
+  -DFREEARC_64BIT \
+  -fno-strict-aliasing \
+  -fwrapv \
+  -fpermissive \
+  -w \
+
+FA_INC = \
+  -I$(FA_SRC) \
+  -I$(FA_SRC)/Compression \
+  -I$(FA_SRC)/Compression/_Encryption \
+  -I$(FA_SRC)/Compression/_Encryption/headers \
+
+$O/FA_Environment.o: $(FA_SRC)/Environment.cpp
+	$(CXX) $(CXXFLAGS) $(FA_FLAGS) $(FA_INC) $<
+
+$O/FA_Common.o: $(FA_SRC)/Compression/Common.cpp
+	$(CXX) $(CXXFLAGS) $(FA_FLAGS) $(FA_INC) $<
+
+$O/FA_CompressionLibrary.o: $(FA_SRC)/Compression/CompressionLibrary.cpp
+	$(CXX) $(CXXFLAGS) $(FA_FLAGS) $(FA_INC) $<
+
+$O/FA_C_LZMA.o: $(FA_SRC)/Compression/LZMA2/C_LZMA.cpp
+	$(CXX) $(CXXFLAGS) $(FA_FLAGS) $(FA_INC) $<
+
+$O/FA_lzma_fastdec.o: $(FA_SRC)/Compression/LZMA2/sdk25/lzma_fastdec.c
+	$(CC) $(CFLAGS) $(FA_FLAGS) $(FA_INC) $<
+
+$O/FA_C_BCJ.o: $(FA_SRC)/Compression/LZMA2/C_BCJ.cpp
+	$(CXX) $(CXXFLAGS) $(FA_FLAGS) $(FA_INC) $<
+
+$O/FA_C_Dict.o: $(FA_SRC)/Compression/Dict/C_Dict.cpp
+	$(CXX) $(CXXFLAGS) $(FA_FLAGS) $(FA_INC) $<
+
+$O/FA_C_Delta.o: $(FA_SRC)/Compression/Delta/C_Delta.cpp
+	$(CXX) $(CXXFLAGS) $(FA_FLAGS) $(FA_INC) $<
+
+$O/FA_C_REP.o: $(FA_SRC)/Compression/REP/C_REP.cpp
+	$(CXX) $(CXXFLAGS) $(FA_FLAGS) $(FA_INC) $<
+
+$O/FA_C_LZP.o: $(FA_SRC)/Compression/LZP/C_LZP.cpp
+	$(CXX) $(CXXFLAGS) $(FA_FLAGS) $(FA_INC) $<
+
+$O/FA_C_PPMD.o: $(FA_SRC)/Compression/PPMD/C_PPMD.cpp
+	$(CXX) $(CXXFLAGS) $(FA_FLAGS) $(FA_INC) $<
+
+$O/FA_C_External.o: $(FA_SRC)/Compression/External/C_External.cpp
+	$(CXX) $(CXXFLAGS) $(FA_FLAGS) $(FA_INC) $<
+
+$O/FA_C_MM.o: $(FA_SRC)/Compression/MM/C_MM.cpp
+	$(CXX) $(CXXFLAGS) $(FA_FLAGS) $(FA_INC) $<
+
+$O/FA_C_TTA.o: $(FA_SRC)/Compression/MM/C_TTA.cpp
+	$(CXX) $(CXXFLAGS) $(FA_FLAGS) $(FA_INC) $<
+
+$O/FA_C_Tornado.o: $(FA_SRC)/Compression/Tornado/C_Tornado.cpp
+	$(CXX) $(CXXFLAGS) $(FA_FLAGS) $(FA_INC) $<
+
+$O/FA_C_GRZip.o: $(FA_SRC)/Compression/GRZip/C_GRZip.cpp
+	$(CXX) $(CXXFLAGS) $(FA_FLAGS) $(FA_INC) $<
+
+$O/FA_C_4x4.o: $(FA_SRC)/Compression/4x4/C_4x4.cpp
+	$(CXX) $(CXXFLAGS) $(FA_FLAGS) $(FA_INC) $<
+
+$O/FA_C_Encryption.o: $(FA_SRC)/Compression/_Encryption/C_Encryption.cpp
+	$(CXX) $(CXXFLAGS) $(FA_FLAGS) $(FA_INC) $<
+
+$O/FA_Lib.o: $(FA_DIR)/FreeArcLib.cpp
+	$(CXX) $(CXXFLAGS) $(FA_FLAGS) $(FA_INC) -I$(FA_DIR) $<
+
+$O/FA_lzma_fastenc.o: $(FA_SRC)/Compression/LZMA2/sdk25/lzma_fastenc.c
+	$(CC) $(CFLAGS) $(FA_FLAGS) $(FA_INC) $<
