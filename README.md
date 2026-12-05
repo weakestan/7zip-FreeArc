@@ -15,6 +15,17 @@
 （参考 [sparanoid/7z](https://github.com/sparanoid/7z) 的汉化项目）把界面
 翻译为中文。文件管理器可以直接打开、解压、创建 `.arc` 归档。
 
+## 最新更新（v26.06-arc2）
+
+- **4x4 并行解压**：`SetCompressionThreads(CPU)`，945 MB 块从 5.6 s 降到 2.5 s；
+- **4x4 并行压缩**：默认压缩链加入 `4x4:lzma`，压缩从 16.2 s 降到 11.5 s；
+- **grzip 大块修复**：`grzip:8mb` 块一次读 4.27 MB，此前被截断到 4 MB 导致 29 个文件 Data Error（`p2m.arc` 现已通过）；
+- **UTF-8 文件名**：归档内文件名按 UTF-8 写入，unarc/自解压可正确解出中文名；
+- **MF_ASM 汇编内核**：匹配查找器（LZFind/LzFind25/tor_match/fa_cpu）接入；
+- **Arc 自解压**：`arc.sfx`（stub + 内嵌 unarc），双击解压到 exe 目录，带 FreeArc 图标；
+- **GUI**：Arc 格式启用“创建自解压程序”，SFX 模块按格式选 `arc.sfx`，`.arc` 使用 `FreeArc.ico`；
+- **右键菜单**：`tools/install_context_menu.ps1`（PowerShell 注册表 API，中文不乱码）或官方 `7-zip.dll` + 本仓库 `7z.dll`。
+
 ## 组件
 
 | 文件 | 说明 |
@@ -25,6 +36,9 @@
 | `7zz.exe` | 命令行版（与官方 7zz 用法相同，额外支持 `.arc`） |
 | `7-zip.chm` | 中文帮助文件（7-Zip 官方简体中文版） |
 | `Lang\zh-cn.txt` | 简体中文界面语言文件 |
+| `arc.sfx` / `FreeArc.ico` | Arc 自解压 stub（内嵌 unarc + 图标）与 `.arc` 文件图标 |
+| `7-zip.dll` | 7-Zip 官方 shell 扩展（右键菜单，LGPL） |
+| `faunarc.dll` | 可选：FreeArc 解码 DLL（供其它程序复用） |
 
 ```
 7zFM.exe                          # 启动图形界面（中文）

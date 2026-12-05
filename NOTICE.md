@@ -53,3 +53,15 @@
 
 如果你不希望引入 GPL 代码，可以删除 `7zip/CPP/7zip/Compress/FreeArc`
 目录以及 `ArcHandler.cpp` 中的 FreeArc 调用，恢复为纯 7-Zip（LGPL）许可。
+
+## 6. 二进制的来源与许可
+
+- `build/7-zip.dll`：**7-Zip 官方** shell 扩展（Windows 资源管理器右键菜单），
+  取自 7-Zip 官方 7z2501-x64 安装包；许可 **GNU LGPL**（7-Zip 许可见
+  `7zip/DOC/License.txt`）。本仓库仅分发该未修改的官方二进制，配合本仓库的
+  `7z.dll` 使用，使 `.arc` 也能出现在右键菜单中。
+- `build/arc.sfx`：本仓库 `tools/arcsfx/` 构建的 Arc 自解压 stub（GPL v2），
+  内嵌 `unarc.exe`（freearc-c，GPL v2）与 `FreeArc.ico`（图标素材，随本项目按 GPL v2 分发）。
+- `build/7z.sfx`、`build/7zCon.sfx`：7-Zip 官方 SFX 模块（LGPL），取自官方安装包。
+- `build/faunarc.dll`：本仓库 FreeArc 解码库的 DLL 封装（GPL v2）。
+- `tools/install_context_menu.ps1`、`tools/add_context_menu.reg`：本仓库右键菜单注册脚本（GPL v2）。
