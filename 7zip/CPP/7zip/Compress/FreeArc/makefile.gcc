@@ -13,8 +13,12 @@ FA_FLAGS = \
   -DFREEARC_WIN \
   -DFREEARC_INTEL_BYTE_ORDER \
   -DFREEARC_64BIT \
+  -DFA_MF_ASM \
   -fno-strict-aliasing \
   -fwrapv \
+  -fno-exceptions \
+  -fno-rtti \
+  -O3 \
   -fpermissive \
   -w \
 
@@ -37,7 +41,11 @@ $O/FA_C_LZMA.o: $(FA_SRC)/Compression/LZMA2/C_LZMA.cpp
 	$(CXX) $(CXXFLAGS) $(FA_FLAGS) $(FA_INC) $<
 
 $O/FA_lzma_fastdec.o: $(FA_SRC)/Compression/LZMA2/sdk25/lzma_fastdec.c
-	$(CC) $(CFLAGS) $(FA_FLAGS) $(FA_INC) $<
+	$(CC) $(CFLAGS) $(FA_FLAGS) $(FA_INC) -DZ7_LZMA_DEC_OPT $<
+
+$O/LzmaDecOpt.o: $(FA_DIR)/LzmaDecOpt.o
+	cp $< $@
+
 
 $O/FA_C_BCJ.o: $(FA_SRC)/Compression/LZMA2/C_BCJ.cpp
 	$(CXX) $(CXXFLAGS) $(FA_FLAGS) $(FA_INC) $<
@@ -83,3 +91,21 @@ $O/FA_Lib.o: $(FA_DIR)/FreeArcLib.cpp
 
 $O/FA_lzma_fastenc.o: $(FA_SRC)/Compression/LZMA2/sdk25/lzma_fastenc.c
 	$(CC) $(CFLAGS) $(FA_FLAGS) $(FA_INC) $<
+# Optional freestanding decoder DLL (same core as the static library).
+$O/faunarc_dll.o: $(FA_DIR)/faunarc_dll.cpp
+	$(CXX) $(CXXFLAGS) $(FA_FLAGS) $(FA_INC) $<
+
+faunarc.dll: $O/faunarc_dll.o $(wildcard $O/FA_*.o) $O/LzmaDecOpt.o $O/fa_cpu_x86_64.o $O/LzFind_x86_64.o $O/LzFind25_x86_64.o $O/tor_match_x86_64.o
+	$(CXX) -shared -o faunarc.dll $^ -Wl,--kill-at -static-libgcc -static-libstdc++ -Wl,--out-implib,faunarc.lib
+# x86-64 match-finder / Tornado / CPU dispatch kernels (same as freearc-c MF_ASM=1).
+$O/fa_cpu_x86_64.o: $(FA_SRC)/Compression/asm/fa_cpu_x86_64.S
+	$(CC) $(CFLAGS) $(FA_FLAGS) $(FA_INC) -I$(FA_SRC)/Compression/asm $<
+
+$O/LzFind_x86_64.o: $(FA_SRC)/Compression/LZMA2/asm/LzFind_x86_64.S
+	$(CC) $(CFLAGS) $(FA_FLAGS) $(FA_INC) -I$(FA_SRC)/Compression/asm $<
+
+$O/LzFind25_x86_64.o: $(FA_SRC)/Compression/LZMA2/asm/LzFind25_x86_64.S
+	$(CC) $(CFLAGS) $(FA_FLAGS) $(FA_INC) -I$(FA_SRC)/Compression/asm $<
+
+$O/tor_match_x86_64.o: $(FA_SRC)/Compression/Tornado/asm/tor_match_x86_64.S
+	$(CC) $(CFLAGS) $(FA_FLAGS) $(FA_INC) -I$(FA_SRC)/Compression/asm $<

@@ -587,10 +587,29 @@ HRESULT UpdateGUI(
     RINOK(ShowDialog(codecs, censor.CensorPaths, options, callback, hwndParent))
     needSetPath = false;
   }
-  if (options.SfxMode && options.SfxModule.IsEmpty())
+  if (options.SfxMode)
   {
-    options.SfxModule = NWindows::NDLL::GetModuleDirPrefix();
-    options.SfxModule += kDefaultSfxModule;
+    // Arc archives need the FreeArc stub (arc.sfx); 7z.sfx only unpacks 7z.
+    bool isArc = false;
+    {
+      const int fin = options.MethodMode.Type.FormatIndex;
+      if (fin >= 0 && fin < (int)codecs->Formats.Size()
+          && codecs->Formats[fin].Name.IsEqualTo_Ascii_NoCase("Arc"))
+        isArc = true;
+    }
+    if (!isArc && cmdArcPath.Len() >= 4)
+      isArc = UString(cmdArcPath.Ptr() + cmdArcPath.Len() - 4).IsEqualTo_Ascii_NoCase(".arc");
+    const char *sfxName = isArc ? "arc.sfx" : NULL;
+    if (sfxName != NULL)
+    {
+      options.SfxModule = NWindows::NDLL::GetModuleDirPrefix();
+      options.SfxModule += sfxName;
+    }
+    else if (options.SfxModule.IsEmpty())
+    {
+      options.SfxModule = NWindows::NDLL::GetModuleDirPrefix();
+      options.SfxModule += kDefaultSfxModule;
+    }
   }
 
   CThreadUpdating tu;

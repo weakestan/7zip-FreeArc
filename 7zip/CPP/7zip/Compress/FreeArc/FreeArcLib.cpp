@@ -3,6 +3,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <thread>
 
 #include "FreeArcLib.h"
 
@@ -81,21 +82,74 @@ int MemCallback(const char *what, void *buf, int size, void *aux)
 
 } // namespace
 
+static int FreeArcThreadCount()
+{
+  unsigned n = std::thread::hardware_concurrency();
+  if (n < 1)
+    n = 1;
+  if (n > 8)
+    n = 8;
+  return (int)n;
+}
+
+#ifdef FA_USE_DLL
+#include <windows.h>
+typedef int (*FA_DLL_DECOMP_FN)(const char *, int (*)(const char *, void *, int, void *), void *,
+    int (*)(const char *, void *, int, void *), void *);
+static FA_DLL_DECOMP_FN g_faDllDec;
+static bool g_faDllInit;
+static void InitFaDll()
+{
+  g_faDllInit = true;
+  wchar_t path[MAX_PATH];
+  path[0] = 0;
+  if (GetModuleFileNameW(NULL, path, MAX_PATH))
+  {
+    wchar_t *slash = wcsrchr(path, L'\\');
+    if (slash) wcscpy(slash + 1, L"faunarc.dll");
+  }
+  HMODULE h = path[0] ? LoadLibraryW(path) : NULL;
+  if (h)
+    g_faDllDec = (FA_DLL_DECOMP_FN)GetProcAddress(h, "FA_DLL_DecompressStream");
+}
+#endif
+
 extern "C" int FreeArc_DecompressStream(const char *method,
     FA_ReadFunc readFunc, void *readCtx, FA_WriteFunc writeFunc, void *writeCtx)
 {
+#ifdef FA_USE_DLL
+  if (!g_faDllInit)
+    InitFaDll();
+  if (g_faDllDec)
+    return g_faDllDec(method, readFunc, readCtx, writeFunc, writeCtx);
+#endif
   if (!method || !readFunc || !writeFunc)
     return FREEARC_ERRCODE_GENERAL;
   char buf[MAX_METHOD_STRLEN];
   CopyMethod(method, buf, sizeof(buf));
+  // Normalize the method chain exactly like unarc does (it always calls
+  // ApplyPasswordToCompressor() before decoding, even without a password).
+  {
+    char canon[MAX_METHOD_STRLEN];
+    if (ApplyPasswordToCompressor(buf, NULL, canon) >= 0 && canon[0])
+      CopyMethod(canon, buf, sizeof(buf));
+  }
+  // freearc-c decodes 4x4 stages in parallel with GetCompressionThreads() workers.
+  SetCompressionThreads(FreeArcThreadCount());
   StreamCtx ctx;
   ctx.readFunc = readFunc;
   ctx.readCtx = readCtx;
   ctx.writeFunc = writeFunc;
   ctx.writeCtx = writeCtx;
+  const int saveOnce = compress_all_at_once;
+  compress_all_at_once = 0;
   const int rc = strchr(buf, '+')
       ? MultiDecompress(buf, StreamCallback, &ctx)
       : Decompress(buf, StreamCallback, &ctx);
+  compress_all_at_once = saveOnce;
+  // NO_MORE_DATA_REQUIRED (-9) means the requested data is complete.
+  if (rc == FREEARC_ERRCODE_NO_MORE_DATA_REQUIRED)
+    return 0;
   return rc < 0 ? rc : 0;
 }
 
@@ -106,6 +160,15 @@ extern "C" int FreeArc_CompressStream(const char *method,
     return FREEARC_ERRCODE_GENERAL;
   char buf[MAX_METHOD_STRLEN];
   CopyMethod(method, buf, sizeof(buf));
+  // Normalize the method chain exactly like unarc does (it always calls
+  // ApplyPasswordToCompressor() before decoding, even without a password).
+  {
+    char canon[MAX_METHOD_STRLEN];
+    if (ApplyPasswordToCompressor(buf, NULL, canon) >= 0 && canon[0])
+      CopyMethod(canon, buf, sizeof(buf));
+  }
+  // freearc-c decodes 4x4 stages in parallel with GetCompressionThreads() workers.
+  SetCompressionThreads(FreeArcThreadCount());
   StreamCtx ctx;
   ctx.readFunc = readFunc;
   ctx.readCtx = readCtx;
@@ -128,7 +191,14 @@ extern "C" int FreeArc_DecompressMem(const char *method,
 
   char buf[MAX_METHOD_STRLEN];
   CopyMethod(method, buf, sizeof(buf));
-  return DecompressMem(buf, (void *)in, (int)inSize, out, (int)outSize);
+  SetCompressionThreads(1);
+  const int saveOnce = compress_all_at_once;
+  compress_all_at_once = 0;
+  const int rc = DecompressMem(buf, (void *)in, (int)inSize, out, (int)outSize);
+  compress_all_at_once = saveOnce;
+  if (rc == FREEARC_ERRCODE_NO_MORE_DATA_REQUIRED)
+    return (int)outSize;
+  return rc;
 }
 
 extern "C" int FreeArc_CompressMem(const char *method,

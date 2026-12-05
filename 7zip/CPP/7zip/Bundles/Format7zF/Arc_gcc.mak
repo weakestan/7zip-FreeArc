@@ -375,6 +375,7 @@ FREEARC_OBJS = \
   $O/FA_Common.o \
   $O/FA_CompressionLibrary.o \
   $O/FA_C_LZMA.o \
+  $O/LzmaDecOpt.o \
   $O/FA_lzma_fastdec.o \
   $O/FA_lzma_fastenc.o \
   $O/FA_C_BCJ.o \
@@ -391,6 +392,10 @@ FREEARC_OBJS = \
   $O/FA_C_4x4.o \
   $O/FA_C_Encryption.o \
   $O/FA_Lib.o \
+  $O/fa_cpu_x86_64.o \
+  $O/LzFind_x86_64.o \
+  $O/LzFind25_x86_64.o \
+  $O/tor_match_x86_64.o \
 
 ARC_OBJS = \
   $(LZMA_DEC_OPT_OBJS) \

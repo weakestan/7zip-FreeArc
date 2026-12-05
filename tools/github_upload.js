@@ -9,6 +9,7 @@
 // incrementally per directory (GitHub rejects very large single tree requests).
 
 const fs = require('fs');
+const crypto = require('crypto');
 const path = require('path');
 const https = require('https');
 const http = require('http');
@@ -36,8 +37,8 @@ const EXCLUDE_DIRS = [
   'node_modules/',
   '.git/',
 ];
-const EXCLUDE_DIR_NAMES = new Set(['b']); // 7zip build output dirs (…/b/g, …/b/dll)
-const EXCLUDE_EXT = new Set(['.o', '.a', '.exe', '.dll', '.obj', '.pdb', '.ilk', '.exp', '.lib', '.bin', '.7z']);
+const EXCLUDE_DIR_NAMES = new Set(['b']); // 7zip build output dirs (鈥?b/g, 鈥?b/dll)
+const EXCLUDE_EXT = new Set(['.o', '.a', '.exe', '.dll', '.obj', '.pdb', '.ilk', '.exp', '.lib', '.bin', '.7z', '.arc', '.zip', '.gz', '.xz', '.zst', '.rar', '.iso']);
 const EXCLUDE_FILES = new Set(['tools/.blob_cache.json']);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -264,16 +265,18 @@ function saveCache(cache) {
 
   for (let i = 0; i < files.length; i++) {
     const f = files[i];
-    if (cache[f.rel]) {
-      blobSha[f.rel] = cache[f.rel];
+    const raw = fs.readFileSync(f.abs);
+    const cacheKey = f.rel + '|' + crypto.createHash('sha1').update(raw).digest('hex');
+    if (cache[cacheKey]) {
+      blobSha[f.rel] = cache[cacheKey];
       reused++;
       continue;
     }
     await sleep(REQUEST_DELAY_MS);
-    const content = fs.readFileSync(f.abs).toString('base64');
+    const content = raw.toString('base64');
     const res = await request('POST', `/repos/${OWNER}/${REPO}/git/blobs`, { content, encoding: 'base64' });
     blobSha[f.rel] = res.sha;
-    cache[f.rel] = res.sha;
+    cache[cacheKey] = res.sha;
     created++;
     if (created % 100 === 0) {
       saveCache(cache);

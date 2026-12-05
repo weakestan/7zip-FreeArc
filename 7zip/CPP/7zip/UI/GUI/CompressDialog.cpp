@@ -353,7 +353,7 @@ static const CFormatInfo g_Formats[] =
     "Arc",
     (1 << 10) - 1,
     0, NULL,
-    kFF_Solid | kFF_Encrypt | kFF_EncryptFileNames
+    kFF_Solid | kFF_Encrypt | kFF_EncryptFileNames | kFF_SFX
   },
   {
     "Hash",

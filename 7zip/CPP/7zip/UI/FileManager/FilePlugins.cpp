@@ -1,6 +1,7 @@
 // FilePlugins.cpp
 
 #include "StdAfx.h"
+#include "../../../Windows/DLL.h"
 
 #include "../Agent/Agent.h"
 
@@ -56,7 +57,12 @@ void CExtDatabase::Read()
       CMyComBSTR iconPath;
       CPluginToIcon plugPair;
       // plugPair.PluginIndex = pluginIndex;
-      if (folderManager->GetIconPath(ext, &iconPath, &iconIndex) == S_OK)
+      if (ext.IsEqualTo_Ascii_NoCase("arc"))
+      {
+        plugPair.IconPath = NWindows::NDLL::GetModuleDirPrefix() + L"FreeArc.ico";
+        plugPair.IconIndex = 0;
+      }
+      else if (folderManager->GetIconPath(ext, &iconPath, &iconIndex) == S_OK)
         if (iconPath)
         {
           plugPair.IconPath = (const wchar_t *)iconPath;

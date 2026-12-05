@@ -1,3 +1,4 @@
+#define LzmaDec_DecodeReal_3 sdk25_LzmaDec_DecodeReal_3
 // fa_rename.h - force-included into every vendored FreeArc translation unit.
 //
 // A few FreeArc helper functions use the same global names as 7-Zip's

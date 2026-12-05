@@ -32,6 +32,8 @@
 #include "../../Common/StringConvert.h"
 
 #include "../../Windows/PropVariant.h"
+#include "../../Windows/Synchronization.h"
+#include "../../Windows/Thread.h"
 #include "../../Windows/TimeUtils.h"
 
 #include "Common/HandlerOut.h"
@@ -326,7 +328,7 @@ static int FA_MemWrite(void *ctx, const void *buf, int size)
 }
 
 static HRESULT DecompressBuffer(const AString &method,
-    const Byte *in, size_t inSize, size_t outSize, std::vector<Byte> &out)
+    const Byte *in, size_t inSize, size_t outSize, std::vector<Byte> &out, bool useStream)
 {
   out.clear();
   if (outSize == 0)
@@ -340,6 +342,22 @@ static HRESULT DecompressBuffer(const AString &method,
   }
 
   out.resize(outSize);
+
+  // Control blocks (HEADER/DIR/FOOTER) are decoded through the in-memory API,
+  // exactly like the reference implementation (unarc).  Data blocks are decoded
+  // through the streaming API, which is what unarc uses for them (required for
+  // chains such as "rep+4x4:tor" and "rep+exe+delta+4x4:lzma").
+  if (!useStream && inSize <= (size_t)0x7FFFFFFF && outSize <= (size_t)0x7FFFFFFF)
+  {
+    const int rc2 = FreeArc_DecompressMem(method, in, inSize, &out[0], outSize);
+    if (rc2 < 0 || (size_t)rc2 != outSize)
+    {
+      out.clear();
+      return S_FALSE;
+    }
+    return S_OK;
+  }
+
   CMemReadCtx rc;
   rc.Data = in;
   rc.Size = inSize;
@@ -348,8 +366,6 @@ static HRESULT DecompressBuffer(const AString &method,
   wc.Data = &out[0];
   wc.Size = outSize;
   wc.Pos = 0;
-  // Streaming API: no 32-bit size limit (the in-memory DecompressMem() takes
-  // int arguments and cannot handle blocks above 2 GB).
   const int rc2 = FreeArc_DecompressStream(method, FA_MemRead, &rc, FA_MemWrite, &wc);
   if (rc2 < 0 || wc.Pos != outSize)
   {
@@ -792,7 +808,7 @@ HRESULT CHandler::DecodeBlock(const CBlock &b, std::vector<Byte> &out)
       _errorMessage += b.Method;
       return E_NOTIMPL;
     }
-    HRESULT hres = DecompressBuffer(method, &comp[0], comp.size(), (size_t)b.OrigSize, out);
+    HRESULT hres = DecompressBuffer(method, &comp[0], comp.size(), (size_t)b.OrigSize, out, false);
     if (hres != S_OK)
     {
       _errorMessage = "Can not decompress FreeArc block (method ";
@@ -859,7 +875,7 @@ HRESULT CHandler::GetBlockData(int blockIndex, const Byte **data, size_t *size)
       std::vector<Byte> comp((size_t)db.CompSize);
       RINOK(InStream_SeekSet(_stream, db.Pos))
       RINOK(ReadStream_FALSE(_stream, &comp[0], comp.size()))
-      RINOK(DecompressBuffer(method, &comp[0], comp.size(), (size_t)db.OrigSize, out))
+      RINOK(DecompressBuffer(method, &comp[0], comp.size(), (size_t)db.OrigSize, out, true))
     }
 
     _cacheBuf.swap(out);
@@ -1396,6 +1412,250 @@ Z7_COM7F_IMF(CHandler::GetProperty(UInt32 index, PROPID propID, PROPVARIANT *val
   COM_TRY_END
 }
 
+// Streaming data-block reader: the block is decoded in a worker thread and
+// delivered through a small ring buffer, so extracting a huge solid block no
+// longer allocates the whole uncompressed block in memory.
+
+static int ArcBlockReadCb(void *ctx, void *buf, int size);
+static int ArcBlockWriteCb(void *ctx, const void *buf, int size);
+
+class CArcBlockStream Z7_final:
+  public ISequentialInStream,
+  public CMyUnknownImp
+{
+  public:
+  Z7_COM_UNKNOWN_IMP_0
+  Z7_IFACE_COM7_IMP(ISequentialInStream)
+
+  CMyComPtr<IInStream> _stream;
+  UInt64 _packPos;
+  UInt64 _packSize;
+  UInt64 _packRead;
+  AString _method;
+
+  // Read-ahead cache: the decoder asks for many small chunks, so the archive
+  // stream is read in large blocks instead of one ReadFile per request.
+  std::vector<Byte> _readBuf;
+  size_t _readPos;
+  size_t _readAvail;
+
+  NWindows::CThread _thread;
+  NWindows::NSynchronization::CCriticalSection _cs;
+  NWindows::NSynchronization::CAutoResetEvent _dataEvt;
+  NWindows::NSynchronization::CAutoResetEvent _spaceEvt;
+
+  std::vector<Byte> _buf;
+  size_t _head;
+  size_t _size;
+  bool _finished;
+  bool _stop;
+  int _rc;
+
+  static THREAD_FUNC_DECL ThreadFunc(LPVOID p);
+  void Decode();
+
+public:
+  CArcBlockStream(): _packPos(0), _packSize(0), _packRead(0),
+      _readPos(0), _readAvail(0),
+      _head(0), _size(0), _finished(false), _stop(false), _rc(0)
+  {
+    _buf.resize((size_t)16 << 20); // 16 MB ring buffer
+    _readBuf.resize((size_t)4 << 20); // 4 MB read-ahead buffer
+    _dataEvt.Create();
+    _spaceEvt.Create();
+  }
+  ~CArcBlockStream();
+
+  HRESULT Init(IInStream *stream, UInt64 packPos, UInt64 packSize, const AString &method);
+  HRESULT Skip(UInt64 size);
+  HRESULT ReadData(void *data, UInt32 size, UInt32 *processedSize) { return Read(data, size, processedSize); }
+
+  int ReadCb(void *buf, int size);
+  int WriteCb(const void *buf, int size);
+};
+
+static int ArcBlockReadCb(void *ctx, void *buf, int size)
+{
+  return ((CArcBlockStream *)ctx)->ReadCb(buf, size);
+}
+
+static int ArcBlockWriteCb(void *ctx, const void *buf, int size)
+{
+  return ((CArcBlockStream *)ctx)->WriteCb(buf, size);
+}
+
+THREAD_FUNC_DECL CArcBlockStream::ThreadFunc(LPVOID p)
+{
+  ((CArcBlockStream *)p)->Decode();
+  return THREAD_FUNC_RET_ZERO;
+}
+
+void CArcBlockStream::Decode()
+{
+  _packRead = 0;
+  if (_stream)
+    _stream->Seek(_packPos, STREAM_SEEK_SET, NULL);
+  const int rc = FreeArc_DecompressStream(_method, ArcBlockReadCb, this, ArcBlockWriteCb, this);
+
+  _cs.Enter();
+  _rc = rc;
+  _finished = true;
+  _cs.Leave();
+  _dataEvt.Set();
+}
+
+HRESULT CArcBlockStream::Init(IInStream *stream, UInt64 packPos, UInt64 packSize, const AString &method)
+{
+  _stream = stream;
+  _packPos = packPos;
+  _packSize = packSize;
+  _method = method;
+  const WRes wres = _thread.Create(ThreadFunc, this);
+  return (wres == 0) ? S_OK : E_FAIL;
+}
+
+CArcBlockStream::~CArcBlockStream()
+{
+  _cs.Enter();
+  _stop = true;
+  _cs.Leave();
+  _dataEvt.Set();
+  _spaceEvt.Set();
+  _thread.Wait_Close();
+}
+
+int CArcBlockStream::ReadCb(void *buf, int size)
+{
+  if (!_stream || size <= 0)
+    return 0;
+  const UInt64 left = _packSize - _packRead;
+  if (left == 0)
+    return 0;
+  if ((UInt64)size > left)
+    size = (int)left;
+  // Large requests (grzip reads a whole block at once) must not be cut at the
+  // 4 MB read-ahead buffer: hand them directly to the archive stream.
+  if ((UInt64)size >= _readBuf.size())
+  {
+    UInt32 total = 0;
+    while (total < (UInt32)size)
+    {
+      UInt32 got = 0;
+      const HRESULT hres = _stream->Read((Byte *)buf + total, (UInt32)size - total, &got);
+      if (hres != S_OK || got == 0)
+        break;
+      total += got;
+    }
+    if (total == 0)
+      return -1;
+    _packRead += total;
+    return (int)total;
+  }
+  UInt32 got = 0;
+  const HRESULT hres = _stream->Read(buf, (UInt32)size, &got);
+  if (hres != S_OK || got == 0)
+    return -1;
+  _packRead += got;
+  return (int)got;
+}
+int CArcBlockStream::WriteCb(const void *buf, int size)
+{
+  const Byte *p = (const Byte *)buf;
+  int left = size;
+  while (left > 0)
+  {
+    _cs.Enter();
+    if (_stop)
+    {
+      _cs.Leave();
+      return -1;
+    }
+    if (_size < _buf.size())
+    {
+      const size_t tail = (_head + _size) % _buf.size();
+      size_t n = _buf.size() - _size;
+      if (n > (size_t)left)
+        n = (size_t)left;
+      size_t first = _buf.size() - tail;
+      if (first > n)
+        first = n;
+      memcpy(&_buf[tail], p, first);
+      if (n > first)
+        memcpy(&_buf[0], p + first, n - first);
+      _size += n;
+      _cs.Leave();
+      _dataEvt.Set();
+      p += n;
+      left -= (int)n;
+      continue;
+    }
+    _cs.Leave();
+    _spaceEvt.Lock();
+  }
+  return size;
+}
+
+Z7_COM7F_IMF(CArcBlockStream::Read(void *data, UInt32 size, UInt32 *processedSize))
+{
+  if (processedSize)
+    *processedSize = 0;
+  Byte *p = (Byte *)data;
+  UInt32 left = size;
+  while (left > 0)
+  {
+    _cs.Enter();
+    if (_stop)
+    {
+      _cs.Leave();
+      return S_FALSE;
+    }
+    if (_size == 0)
+    {
+      if (_finished)
+      {
+        _cs.Leave();
+        if (_rc < 0)
+          return S_FALSE;
+        break;
+      }
+      _cs.Leave();
+      _dataEvt.Lock();
+      continue;
+    }
+    size_t n = _size;
+    if (n > (size_t)left)
+      n = (size_t)left;
+    const size_t first = _buf.size() - _head;
+    const size_t take = (first < n) ? first : n;
+    memcpy(p, &_buf[_head], take);
+    if (n > take)
+      memcpy(p + take, &_buf[0], n - take);
+    _head = (_head + n) % _buf.size();
+    _size -= n;
+    _cs.Leave();
+    _spaceEvt.Set();
+    p += n;
+    left -= (UInt32)n;
+  }
+  if (processedSize)
+    *processedSize = size - left;
+  return S_OK;
+}
+
+HRESULT CArcBlockStream::Skip(UInt64 size)
+{
+  Byte buf[1 << 16];
+  while (size > 0)
+  {
+    UInt32 want = (UInt32)(size < sizeof(buf) ? size : sizeof(buf));
+    UInt32 got = 0;
+    const HRESULT hres = Read(buf, want, &got);
+    if (hres != S_OK || got == 0)
+      return S_FALSE;
+    size -= got;
+  }
+  return S_OK;
+}
 Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
     Int32 testMode, IArchiveExtractCallback *extractCallback))
 {
@@ -1411,7 +1671,6 @@ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
     totalSize += _items[allFilesMode ? (unsigned)i : (unsigned)indices[i]].Size;
   RINOK(extractCallback->SetTotal(totalSize))
 
-  // Encrypted data blocks need the password from the extract callback.
   if ((_encryptedData || _encryptedHeaders) && _password.IsEmpty())
     GetPasswordFromCallback(extractCallback, _password);
 
@@ -1419,8 +1678,16 @@ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
   lps->Init(extractCallback, false);
 
   UInt64 currentTotalSize = 0;
+
+  CMyComPtr<ISequentialInStream> blockStream;
+  CArcBlockStream *blockStreamImpl = NULL;
+  std::vector<Byte> ioBuf((size_t)1 << 20);
+  int curBlock = -1;
+  UInt64 curPos = 0;
+
   for (UInt32 i = 0; i < numItems; i++)
   {
+    if ((i & 31) == 0)
     {
       CLocalProgress *lps2 = lps.ClsPtr();
       lps2->InSize = currentTotalSize;
@@ -1446,28 +1713,68 @@ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
     Int32 opRes = NExtract::NOperationResult::kOK;
     if (!item.IsDir && item.Size != 0)
     {
-      const Byte *data = NULL;
-      size_t size = 0;
-      const HRESULT res = GetBlockData(item.BlockIndex, &data, &size);
-      if (res != S_OK)
+      const CDataBlock &db = _blocks[(unsigned)item.BlockIndex];
+      if (IsEncryptedMethod(db.Method))
       {
-        opRes = (res == E_NOTIMPL) ?
-            NExtract::NOperationResult::kUnsupportedMethod :
-            NExtract::NOperationResult::kDataError;
-      }
-      else if (item.Offset > size || item.Size > size - item.Offset || item.Size > 0xFFFFFFFF)
-      {
-        opRes = NExtract::NOperationResult::kDataError;
+        const Byte *data = NULL;
+        size_t bsize = 0;
+        const HRESULT res = GetBlockData(item.BlockIndex, &data, &bsize);
+        if (res != S_OK)
+          opRes = (res == E_NOTIMPL) ?
+              NExtract::NOperationResult::kUnsupportedMethod :
+              NExtract::NOperationResult::kDataError;
+        else if (item.Offset > bsize || item.Size > bsize - item.Offset || item.Size > 0xFFFFFFFF)
+          opRes = NExtract::NOperationResult::kDataError;
+        else
+        {
+          const Byte *p = data + item.Offset;
+          if (!testMode && realOutStream)
+            RINOK(WriteStream(realOutStream, p, (size_t)item.Size))
+          if (CrcCalc(p, (UInt32)item.Size) != item.Crc)
+            opRes = NExtract::NOperationResult::kCRCError;
+        }
       }
       else
       {
-        const Byte *p = data + item.Offset;
-        if (!testMode && realOutStream)
+        if (!blockStream || item.BlockIndex != curBlock || item.Offset < curPos)
         {
-          RINOK(WriteStream(realOutStream, p, (size_t)item.Size))
+          blockStreamImpl = new CArcBlockStream;
+          blockStream = (ISequentialInStream *)blockStreamImpl;
+          RINOK(blockStreamImpl->Init(_stream, db.Pos, db.CompSize, db.Method))
+          curBlock = item.BlockIndex;
+          curPos = 0;
         }
-        if (CrcCalc(p, (UInt32)item.Size) != item.Crc)
-          opRes = NExtract::NOperationResult::kCRCError;
+        if (item.Offset > curPos)
+        {
+          if (blockStreamImpl->Skip(item.Offset - curPos) != S_OK)
+            opRes = NExtract::NOperationResult::kDataError;
+          else
+            curPos = item.Offset;
+        }
+        if (opRes == NExtract::NOperationResult::kOK)
+        {
+          UInt32 crc = CRC_INIT_VAL;
+          UInt64 left = item.Size;
+          while (left > 0)
+          {
+            Byte *buf = &ioBuf[0];
+            UInt32 want = (UInt32)(left < (UInt64)ioBuf.size() ? left : (UInt64)ioBuf.size());
+            UInt32 got = 0;
+            const HRESULT hres = blockStreamImpl->ReadData(buf, want, &got);
+            if (hres != S_OK || got == 0)
+            {
+              opRes = NExtract::NOperationResult::kDataError;
+              break;
+            }
+            crc = CrcUpdate(crc, buf, got);
+            if (!testMode && realOutStream)
+              RINOK(WriteStream(realOutStream, buf, got))
+            left -= got;
+          }
+          if (opRes == NExtract::NOperationResult::kOK && CRC_GET_DIGEST(crc) != item.Crc)
+            opRes = NExtract::NOperationResult::kCRCError;
+          curPos = item.Offset + item.Size;
+        }
       }
     }
     RINOK(extractCallback->SetOperationResult(opRes))
@@ -1475,7 +1782,6 @@ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
   return S_OK;
   COM_TRY_END
 }
-
 Z7_COM7F_IMF(CHandler::GetStream(UInt32 index, ISequentialInStream **stream))
 {
   COM_TRY_BEGIN
@@ -1554,9 +1860,14 @@ class CSolidInStream Z7_final:
   CObjectVector<CWFile> *_files;
   unsigned _index;
   unsigned _endIndex;
+  unsigned _start;
+  CObjectVector<CMyComPtr<ISequentialInStream>> _streams;
   CMyComPtr<ISequentialInStream> _cur;
   UInt32 _crc;
   UInt64 _fileRead;
+  std::vector<Byte> _readBuf;
+  size_t _readPos;
+  size_t _readAvail;
 
   HRESULT OpenNextNewFile()
   {
@@ -1572,7 +1883,7 @@ class CSolidInStream Z7_final:
         _index++;
         continue;
       }
-      RINOK(_callback->GetStream(f.Index, &_cur))
+      _cur = _streams[_index - _start];
       if (!_cur)
         return E_FAIL;
       _crc = CRC_INIT_VAL;
@@ -1585,7 +1896,31 @@ public:
   CSolidInStream(IArchiveUpdateCallback *callback, CHandler *handler,
       CObjectVector<CWFile> &files, unsigned startIndex, unsigned endIndex):
     _callback(callback), _handler(handler), _files(&files),
-    _index(startIndex), _endIndex(endIndex), _crc(0), _fileRead(0) {}
+    _index(startIndex), _endIndex(endIndex), _crc(0), _fileRead(0),
+    _start(startIndex), _readPos(0), _readAvail(0)
+  {
+    _readBuf.resize((size_t)4 << 20);
+  }
+
+  HRESULT Prefetch()
+  {
+    _streams.Clear();
+    for (unsigned i = _start; i < _endIndex; i++)
+    {
+      CWFile &f = (*_files)[i];
+      if (f.IsDir || f.IsSymLink || f.Size == 0 || !f.NewData)
+      {
+        _streams.Add(NULL);
+        continue;
+      }
+      CMyComPtr<ISequentialInStream> s;
+      RINOK(_callback->GetStream(f.Index, &s))
+      if (!s)
+        return E_FAIL;
+      _streams.Add(s);
+    }
+    return S_OK;
+  }
 
   UInt32 GetCrc() const { return _crc; }
 
@@ -1631,28 +1966,42 @@ Z7_COM7F_IMF(CSolidInStream::Read(void *data, UInt32 size, UInt32 *processedSize
       if (res == S_FALSE)
         return S_OK;
       RINOK(res)
+      _readAvail = 0;
     }
-    UInt32 processed = 0;
-    RINOK(_cur->Read(data, size, &processed))
-    if (processed != 0)
+    if (_readAvail == 0)
     {
       CWFile &f2 = (*_files)[_index];
-      _crc = CrcUpdate(_crc, data, processed);
-      _fileRead += processed;
-      // The caller may stop reading exactly at the end of the block, so the
-      // CRC of the last file has to be stored without waiting for an extra
-      // zero-length read.
+      const UInt64 left = f2.Size - _fileRead;
+      UInt32 want = (UInt32)(left < (UInt64)_readBuf.size() ? left : (UInt64)_readBuf.size());
+      UInt32 got = 0;
+      RINOK(_cur->Read(&_readBuf[0], want, &got))
+      if (got == 0)
+        return S_FALSE;
+      _readPos = 0;
+      _readAvail = got;
+    }
+    size_t n = _readAvail;
+    if (n > (size_t)size)
+      n = (size_t)size;
+    memcpy(data, &_readBuf[_readPos], n);
+    _readPos += n;
+    _readAvail -= n;
+    {
+      CWFile &f2 = (*_files)[_index];
+      _crc = CrcUpdate(_crc, data, (UInt32)n);
+      _fileRead += n;
       if (_fileRead == f2.Size)
       {
         f2.Crc = CRC_GET_DIGEST(_crc);
         _index++;
         _cur.Release();
         _fileRead = 0;
+        _readAvail = 0;
       }
-      if (processedSize)
-        *processedSize = processed;
-      return S_OK;
     }
+    if (processedSize)
+      *processedSize = (UInt32)n;
+    return S_OK;
     // end of the current file
     CWFile &f = (*_files)[_index];
     if (_fileRead != f.Size)
@@ -1674,6 +2023,15 @@ struct CFileReadCtx
 static int FA_FileRead(void *ctx, void *buf, int size)
 {
   return (int)fread(buf, 1, (size_t)size, ((CFileReadCtx *)ctx)->File);
+}
+
+static int FA_StreamRead(void *ctx, void *buf, int size)
+{
+  UInt32 got = 0;
+  const HRESULT hres = ((ISequentialInStream *)ctx)->Read(buf, (UInt32)size, &got);
+  if (hres != S_OK)
+    return -1;
+  return (int)got;
 }
 
 static int FA_StreamWrite(void *ctx, const void *buf, int size)
@@ -1749,37 +2107,11 @@ static HRESULT WriteDataBlock(ISequentialOutStream *outStream, UInt64 &outPos,
   if (!FreeArc_IsMethodSupported(compressMethod))
     return E_NOTIMPL;
 
-  // The FreeArc encoder reads from a worker thread, so the 7-Zip update
-  // callbacks must not be invoked there.  Spill the solid block into a
-  // temporary file first: memory usage stays low and there is no 2 GB limit.
-  FILE *tmp = tmpfile();
-  if (!tmp)
-    return E_OUTOFMEMORY;
-  for (;;)
-  {
-    Byte buf[1 << 16];
-    UInt32 got = 0;
-    const HRESULT hres = in->Read(buf, sizeof(buf), &got);
-    if (hres != S_OK)
-    {
-      fclose(tmp);
-      return hres;
-    }
-    if (got == 0)
-      break;
-    if (fwrite(buf, 1, got, tmp) != got)
-    {
-      fclose(tmp);
-      return E_FAIL;
-    }
-  }
-  rewind(tmp);
-
-  CFileReadCtx rc;
-  rc.File = tmp;
-  const int prc = FreeArc_CompressStream(compressMethod, FA_FileRead, &rc,
+  // Direct write: the encoder pulls the data from the 7-Zip stream on its
+  // worker thread and pushes the compressed bytes straight into the archive.
+  // No temporary file and no intermediate copy.
+  const int prc = FreeArc_CompressStream(compressMethod, FA_StreamRead, (void *)(ISequentialInStream *)in,
       FA_StreamWrite, (void *)(ISequentialOutStream *)counted);
-  fclose(tmp);
   if (prc < 0)
     return S_FALSE;
 
@@ -1991,14 +2323,14 @@ static AString MakeDataMethod(UInt32 level, const AString &userMethod)
   // The dictionary/memory limits are kept moderate so that the 7-Zip process
   // does not need gigabytes of RAM for a 64 MB solid block.
   if (level <= 2)
-    return AString("rep:32m+exe+delta+lzma:16mb:fast:ht4:32");
+    return AString("rep:32m+exe+delta+4x4:lzma:16mb:fast:ht4:32");
   if (level <= 4)
-    return AString("rep:64m+exe+delta+lzma:32mb:normal:bt4:64");
+    return AString("rep:64m+exe+delta+4x4:lzma:32mb:normal:bt4:64");
   if (level <= 6)
-    return AString("rep:96m+exe+delta+lzma:64mb:normal:bt4:64");
+    return AString("rep:96m+exe+delta+4x4:lzma:64mb:normal:bt4:64");
   if (level <= 8)
-    return AString("rep:128m+exe+delta+lzma:64mb:max:bt4:128");
-  return AString("rep:128m+exe+delta+lzma:64mb:max:bt4:256");
+    return AString("rep:128m+exe+delta+4x4:lzma:64mb:max:bt4:128");
+  return AString("rep:128m+exe+delta+4x4:lzma:64mb:max:bt4:256");
 }
 
 Z7_COM7F_IMF(CHandler::UpdateItems(ISequentialOutStream *outStream, UInt32 numItems,
@@ -2170,6 +2502,7 @@ HRESULT CHandler::WriteArchive(ISequentialOutStream *outStream, UInt32 numItems,
       {
         const unsigned blockEnd = i + 1;
         CSolidInStream *solidSpec = new CSolidInStream(callback, this, files, blockStart, blockEnd);
+        RINOK(solidSpec->Prefetch())
         CMyComPtr<ISequentialInStream> solid = solidSpec;
         CDataBlock db;
         RINOK(WriteDataBlock(outStream, outPos, dataMethod, _password.Ptr(), _encAlgorithm, solidSpec, blockSize, db))
@@ -2202,7 +2535,7 @@ HRESULT CHandler::WriteArchive(ISequentialOutStream *outStream, UInt32 numItems,
     std::vector<unsigned> dirNumbers(files.Size());
     for (unsigned i = 0; i < files.Size(); i++)
     {
-      AString d = UnicodeStringToMultiByte(files[i].Dir, CP_ACP);
+      AString d = UnicodeStringToMultiByte(files[i].Dir, CP_UTF8);
       d.Replace('\\', '/');
       int found = -1;
       for (unsigned k = 0; k < dirs.Size(); k++)
@@ -2225,7 +2558,7 @@ HRESULT CHandler::WriteArchive(ISequentialOutStream *outStream, UInt32 numItems,
 
     for (unsigned i = 0; i < files.Size(); i++)
     {
-      AString n = UnicodeStringToMultiByte(files[i].Name, CP_ACP);
+      AString n = UnicodeStringToMultiByte(files[i].Name, CP_UTF8);
       n.Replace('\\', '/');
       w.WriteString(n);
     }
